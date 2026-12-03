@@ -45,12 +45,14 @@ def get_db_connection(database: str) -> lancedb.DBConnection:
             "aws_secret_access_key": R2_SECRET_ACCESS_KEY,
         }
         if R2_ENDPOINT:
-            storage_options.update({
-                "endpoint": R2_ENDPOINT,
-                "aws_endpoint": R2_ENDPOINT,
-                "aws_virtual_hosted_style": "false",
-                "virtual_hosted_style_request": "false",
-            })
+            storage_options.update(
+                {
+                    "endpoint": R2_ENDPOINT,
+                    "aws_endpoint": R2_ENDPOINT,
+                    "aws_virtual_hosted_style": "false",
+                    "virtual_hosted_style_request": "false",
+                }
+            )
         connection = lancedb.connect(database, storage_options=storage_options)
     else:
         connection = lancedb.connect(database)
