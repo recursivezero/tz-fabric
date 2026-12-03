@@ -1,6 +1,7 @@
 import time
 
 import lancedb
+from constants import R2_ACCESS_KEY_ID, R2_ENDPOINT, R2_REGION, R2_SECRET_ACCESS_KEY
 from utils.logger import logThis
 
 
@@ -35,7 +36,24 @@ def get_db_connection(database: str) -> lancedb.DBConnection:
     if cached:
         return cached
 
-    connection = lancedb.connect(database)
+    if database.startswith(("s3://", "r2://")):
+        region = "us-east-1" if R2_REGION in (None, "", "auto") else R2_REGION
+        storage_options = {
+            "aws_region": region,
+            "region": region,
+            "aws_access_key_id": R2_ACCESS_KEY_ID,
+            "aws_secret_access_key": R2_SECRET_ACCESS_KEY,
+        }
+        if R2_ENDPOINT:
+            storage_options.update({
+                "endpoint": R2_ENDPOINT,
+                "aws_endpoint": R2_ENDPOINT,
+                "aws_virtual_hosted_style": "false",
+                "virtual_hosted_style_request": "false",
+            })
+        connection = lancedb.connect(database, storage_options=storage_options)
+    else:
+        connection = lancedb.connect(database)
     _db_cache.put(database, connection)
     return connection
 
