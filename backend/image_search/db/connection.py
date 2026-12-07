@@ -79,11 +79,3 @@ def get_table(database: str, table_name: str, max_retries=5, delay=0.5):
             time.sleep(delay)
 
     raise RuntimeError(f"Failed to load table {table_name} after {max_retries} retries")
-
-
-def warm_up_table_model(table):
-    try:
-        _ = table.search("warmup").limit(1).to_list()
-        logThis.info("Table  warmed up")
-    except Exception as e:
-        logThis.info(f"Model warm-up failed: {e}")
