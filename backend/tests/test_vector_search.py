@@ -3,10 +3,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
+from fastapi import HTTPException
 from PIL import Image
 
 from image_search.color_rank import COLORS, dominant_color
 from image_search.vector_search import run_vector_search
+from routes.search import _search_index
 
 
 class VectorSearchTests(unittest.TestCase):
@@ -56,3 +58,10 @@ class VectorSearchTests(unittest.TestCase):
 
         self.query.select.assert_called_once_with(["image_uri"])
         self.assertEqual(paths, ["stock/red.jpg", "stock/yellow.jpg"])
+
+    @patch("routes.search.get_table", return_value=None)
+    def test_missing_index_is_reported_as_unavailable(self, _get_table):
+        with self.assertRaises(HTTPException) as raised:
+            _search_index("fabric", 10, [])
+
+        self.assertEqual(raised.exception.status_code, 503)

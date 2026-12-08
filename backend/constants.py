@@ -44,7 +44,12 @@ MODELS = {
         "api_url": "https://api.github.com/repos/recursivezero/tz-script/releases/tags/v3.5.0",
     },
 }
-DATABASE_PATH = os.getenv("FABRIC_LANCEDB_URI", str(PROJECT_DIR / "database"))
+_default_database_path = (
+    f"s3://{R2_BUCKET_NAME}/table"
+    if R2_BUCKET_NAME
+    else str(PROJECT_DIR / "database")
+)
+DATABASE_PATH = os.getenv("FABRIC_LANCEDB_URI", _default_database_path)
 FABRIC_COLLECTION = "fabric_data"
 PROCESSING_TIMES_COLLECTION = "fabric_log"
 

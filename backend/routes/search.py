@@ -1,6 +1,8 @@
 import io
+import mimetypes
 import time
 from pathlib import Path
+from uuid import uuid4
 from typing import List, Optional
 
 from utils.image_utils import parse_list
@@ -23,6 +25,8 @@ from constants import (
     DATABASE_PATH,
     ENVIRONMENT,
     TABLE_NAME,
+    R2_BUCKET_NAME,
+    R2_ENDPOINT,
     UPLOAD_FOLDER_FABRIC,
 )
 from routes.routes_helper import allowed_file
@@ -38,18 +42,52 @@ router = APIRouter(
 
 def _search_index(query, limit: int, categories: List[str]) -> List[str]:
     table = get_table(DATABASE_PATH, TABLE_NAME)
+    if table is None:
+        raise HTTPException(
+            status_code=503, detail="Fabric search index is not available."
+        )
     _, paths = run_vector_search(table, query, limit=limit, category=categories)
     return paths
 
 
+def _decode_search_image(image_bytes: bytes) -> Image.Image:
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as source:
+            if source.width * source.height > 40_000_000:
+                raise ValueError("Image exceeds the pixel limit")
+            oriented = ImageOps.exif_transpose(source)
+            oriented.thumbnail((1024, 1024))
+            rgba = oriented.convert("RGBA")
+            image = Image.new("RGB", rgba.size, "white")
+            image.paste(rgba, mask=rgba.getchannel("A"))
+            return image
+    except (
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+        Image.DecompressionBombError,
+    ) as exc:
+        raise HTTPException(
+            status_code=400, detail="The uploaded image could not be read."
+        ) from exc
+
+
 def _save_upload(filename: str, image_bytes: bytes) -> None:
     try:
-        if ENVIRONMENT == "development":
-            (Path(UPLOAD_FOLDER_FABRIC) / filename).write_bytes(image_bytes)
+        key = f"{uuid4().hex}{Path(filename).suffix.lower()}"
+        if ENVIRONMENT == "development" and not (R2_BUCKET_NAME and R2_ENDPOINT):
+            folder = Path(UPLOAD_FOLDER_FABRIC)
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / key).write_bytes(image_bytes)
         else:
-            upload_file(image_bytes, f"uploaded/search/{filename}")
+            content_type = mimetypes.guess_type(key)[0] or "application/octet-stream"
+            upload_file(
+                image_bytes,
+                f"uploaded/search/{key}",
+                content_type=content_type,
+            )
     except Exception:
-        logThis.warning("Could not save the image search upload")
+        logThis.exception("Could not save the image search upload")
 
 
 @router.post("", response_model=SearchResponse)
@@ -80,6 +118,8 @@ async def image_search(
 
         if "application/json" in content_type:
             body = await request.json()
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=400, detail="Expected a search object.")
             search_term = body.get("search_term")
             limit = body.get("limit", 5)
             page = body.get("page", 1)
@@ -99,7 +139,16 @@ async def image_search(
         per_page = per_page or limit or 10
         page = page or 1
 
-        # Profanity filter
+        if any(type(value) is not int for value in (page, per_page)) or (
+            limit is not None and type(limit) is not int
+        ):
+            raise HTTPException(status_code=400, detail="Invalid search pagination.")
+        limit = max(1, min(50, limit or 20))
+
+        if search_term is not None and not isinstance(search_term, str):
+            raise HTTPException(status_code=400, detail="Invalid search term.")
+        if search_term:
+            search_term = search_term.strip()
         if search_term:
             try:
                 search_term = filter_profanity_from_query(search_term, mode="api")
@@ -118,22 +167,12 @@ async def image_search(
                 raise HTTPException(status_code=400, detail="Unsupported file type.")
 
             filename = secure_filename(file.filename)
-            image_bytes = await file.read()
-            try:
-                with Image.open(io.BytesIO(image_bytes)) as source:
-                    oriented = ImageOps.exif_transpose(source)
-                    oriented.thumbnail((1024, 1024))
-                    rgba = oriented.convert("RGBA")
-                    image = Image.new("RGB", rgba.size, "white")
-                    image.paste(rgba, mask=rgba.getchannel("A"))
-            except (
-                UnidentifiedImageError,
-                OSError,
-                Image.DecompressionBombError,
-            ) as exc:
+            image_bytes = await file.read(5 * 1024 * 1024 + 1)
+            if not image_bytes or len(image_bytes) > 5 * 1024 * 1024:
                 raise HTTPException(
-                    status_code=400, detail="The uploaded image could not be read."
-                ) from exc
+                    status_code=400, detail="Image must be between 1 byte and 5 MB."
+                )
+            image = await run_in_threadpool(_decode_search_image, image_bytes)
 
             search_start = time.time()
             limit = limit or 20
