@@ -1,20 +1,32 @@
 import io
+import mimetypes
 import time
 from pathlib import Path
+from uuid import uuid4
 from typing import List, Optional
 
 from utils.image_utils import parse_list
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from PIL import Image
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+)
+from PIL import Image, ImageOps, UnidentifiedImageError
 from routes.routes_helper import SearchResponse, sanitize
-from image_search.db.connection import get_table, warm_up_table_model
-from image_search.schema import Fabric
+from image_search.db.connection import get_table
 from image_search.vector_search import run_vector_search
-from utils.aws_helper import generate_cdn_url, upload_file
+from starlette.concurrency import run_in_threadpool
+from utils.aws_helper import upload_file
 from constants import (
     DATABASE_PATH,
     ENVIRONMENT,
     TABLE_NAME,
+    R2_BUCKET_NAME,
+    R2_ENDPOINT,
     UPLOAD_FOLDER_FABRIC,
 )
 from routes.routes_helper import allowed_file
@@ -28,85 +40,67 @@ router = APIRouter(
 )
 
 
-SAMPLE_FALLBACK_RESULTS = [
-    "/assets/sample1.jpeg",
-    "/assets/sample2.jpeg",
-    "/assets/sample3.jpeg",
-]
+def _search_index(query, limit: int, categories: List[str]) -> List[str]:
+    table = get_table(DATABASE_PATH, TABLE_NAME)
+    if table is None:
+        raise HTTPException(
+            status_code=503, detail="Fabric search index is not available."
+        )
+    _, paths = run_vector_search(table, query, limit=limit, category=categories)
+    return paths
 
 
-def _fallback_search_results(
-    search_term: Optional[str], limit: Optional[int]
-) -> List[str]:
-    """Return safe bundled sample images when the vector DB is unavailable.
-
-    Local/dev installs often do not include the LanceDB table or embedding model.
-    Instead of throwing a 500 and showing a broken Search page, keep the feature
-    usable with the bundled sample fabric images until the real table is ready.
-    """
-    requested = max(1, min(int(limit or 20), 20))
-    query = (search_term or "").strip().lower()
-    results = SAMPLE_FALLBACK_RESULTS.copy()
-
-    if any(word in query for word in ("red", "maroon", "silk", "satin", "embroider")):
-        results = [
-            "/assets/sample1.jpeg",
-            "/assets/sample3.jpeg",
-            "/assets/sample2.jpeg",
-        ]
-    elif any(
-        word in query
-        for word in ("blue", "cotton", "pastel", "floral", "cream", "white")
-    ):
-        results = [
-            "/assets/sample2.jpeg",
-            "/assets/sample1.jpeg",
-            "/assets/sample3.jpeg",
-        ]
-
-    while len(results) < requested:
-        results.extend(SAMPLE_FALLBACK_RESULTS)
-    return results[:requested]
+def _decode_search_image(image_bytes: bytes) -> Image.Image:
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as source:
+            if source.width * source.height > 40_000_000:
+                raise ValueError("Image exceeds the pixel limit")
+            oriented = ImageOps.exif_transpose(source)
+            oriented.thumbnail((1024, 1024))
+            rgba = oriented.convert("RGBA")
+            image = Image.new("RGB", rgba.size, "white")
+            image.paste(rgba, mask=rgba.getchannel("A"))
+            return image
+    except (
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+        Image.DecompressionBombError,
+    ) as exc:
+        raise HTTPException(
+            status_code=400, detail="The uploaded image could not be read."
+        ) from exc
 
 
-def _fallback_search_response(
-    search_term: Optional[str],
-    limit: Optional[int],
-    page: Optional[int],
-    per_page: Optional[int],
-):
-    safe_page = max(1, int(page or 1))
-    safe_per_page = max(1, min(int(per_page or limit or 20), 50))
-    all_results = _fallback_search_results(search_term, limit or safe_per_page)
-    total_results = len(all_results)
-    total_pages = max(1, (total_results + safe_per_page - 1) // safe_per_page)
-    safe_page = min(safe_page, total_pages)
-    offset = (safe_page - 1) * safe_per_page
-    paginated_results = all_results[offset : offset + safe_per_page]
-
-    return {
-        "message": "Search is using bundled sample results because the vector index is not available yet.",
-        "results": paginated_results,
-        "pagination": {
-            "page": safe_page,
-            "per_page": safe_per_page,
-            "total_results": total_results,
-            "total_pages": total_pages,
-            "has_next": safe_page < total_pages,
-            "has_prev": safe_page > 1,
-        },
-    }
+def _save_upload(filename: str, image_bytes: bytes) -> None:
+    try:
+        key = f"{uuid4().hex}{Path(filename).suffix.lower()}"
+        if ENVIRONMENT == "development" and not (R2_BUCKET_NAME and R2_ENDPOINT):
+            folder = Path(UPLOAD_FOLDER_FABRIC)
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / key).write_bytes(image_bytes)
+        else:
+            content_type = mimetypes.guess_type(key)[0] or "application/octet-stream"
+            upload_file(
+                image_bytes,
+                f"uploaded/search/{key}",
+                content_type=content_type,
+            )
+    except Exception:
+        logThis.exception("Could not save the image search upload")
 
 
 @router.post("", response_model=SearchResponse)
 async def image_search(
     request: Request,
+    background_tasks: BackgroundTasks,
     file: Optional[UploadFile] = File(None),
     search_term: Optional[str] = Form(None),
     category: Optional[List[str]] = Form(None),
     limit: Optional[int] = Form(None),
     page: Optional[int] = Form(None),
     per_page: Optional[int] = Form(None),
+    archive_upload: bool = Form(True),
 ):
     """
     Unified search endpoint.
@@ -121,19 +115,16 @@ async def image_search(
         content_type = request.headers.get("content-type", "")
         parsed_categories = parse_list(category)
         sanitized_categories = sanitize(parsed_categories)
-        print("DEBUG  sanitized_categories:", sanitized_categories)
-        # final_categories = replace_with_multiple(
-        #     sanitized_categories, target="product", replacements=["single", "group"]
-        # )
-        # print("DEBUG final_categories:", final_categories)
 
         if "application/json" in content_type:
             body = await request.json()
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=400, detail="Expected a search object.")
             search_term = body.get("search_term")
             limit = body.get("limit", 5)
             page = body.get("page", 1)
             per_page = body.get("per_page", 10)
-            file = body.get("file")
+            sanitized_categories = sanitize(parse_list(body.get("category")))
         else:
             # Normalize empty file from Swagger UI
             if file is not None and getattr(file, "filename", "") == "":
@@ -148,7 +139,16 @@ async def image_search(
         per_page = per_page or limit or 10
         page = page or 1
 
-        # Profanity filter
+        if any(type(value) is not int for value in (page, per_page)) or (
+            limit is not None and type(limit) is not int
+        ):
+            raise HTTPException(status_code=400, detail="Invalid search pagination.")
+        limit = max(1, min(50, limit or 20))
+
+        if search_term is not None and not isinstance(search_term, str):
+            raise HTTPException(status_code=400, detail="Invalid search term.")
+        if search_term:
+            search_term = search_term.strip()
         if search_term:
             try:
                 search_term = filter_profanity_from_query(search_term, mode="api")
@@ -161,25 +161,24 @@ async def image_search(
         if page < 1:
             page = 1
 
-        table = get_table(DATABASE_PATH, TABLE_NAME)
-        warm_up_table_model(table)
-
         # IMAGE SEARCH
         if file and file.filename:
             if not allowed_file(file.filename):
                 raise HTTPException(status_code=400, detail="Unsupported file type.")
 
             filename = secure_filename(file.filename)
-            image_bytes = await file.read()
-            image = Image.open(io.BytesIO(image_bytes))
+            image_bytes = await file.read(5 * 1024 * 1024 + 1)
+            if not image_bytes or len(image_bytes) > 5 * 1024 * 1024:
+                raise HTTPException(
+                    status_code=400, detail="Image must be between 1 byte and 5 MB."
+                )
+            image = await run_in_threadpool(_decode_search_image, image_bytes)
 
             search_start = time.time()
             limit = limit or 20
-            _, image_paths = run_vector_search(
-                table, Fabric, image, limit=limit, category=sanitized_categories
+            image_paths = await run_in_threadpool(
+                _search_index, image, limit, sanitized_categories
             )
-            print("DEBUG image_paths:", image_paths)
-            print("DEBUG sanitized_categories in image search:", sanitized_categories)
             search_time = time.time() - search_start
             logThis.info(
                 f"Vector search took {search_time:.4f}s", extra={"color": "green"}
@@ -196,26 +195,15 @@ async def image_search(
             offset = (page - 1) * per_page
             paginated_results = image_paths[offset : offset + per_page]
 
-            # Save file (local vs S3)
-            if ENVIRONMENT == "development":
-                file_path = Path(UPLOAD_FOLDER_FABRIC) / filename
-                with file_path.open("wb") as f:
-                    f.write(image_bytes)
-                logThis.info(
-                    f"File saved locally at {file_path}", extra={"color": "green"}
-                )
-            else:
-                s3_key = f"uploaded/search/{filename}"
-                await file.seek(0)
-                upload_success = upload_file(await file.read(), s3_key)
-                if upload_success:
-                    file_url = generate_cdn_url(s3_key)
-                    logThis.info(
-                        f"File saved to S3 at {file_url}", extra={"color": "green"}
-                    )
+            if archive_upload:
+                background_tasks.add_task(_save_upload, filename, image_bytes)
 
             return {
-                "message": "File uploaded successfully after search",
+                "message": (
+                    "Similar fabric images found"
+                    if image_paths
+                    else "No similar fabric images found"
+                ),
                 "results": paginated_results,
                 "pagination": {
                     "page": page,
@@ -231,10 +219,9 @@ async def image_search(
         elif search_term:
             search_start = time.time()
             limit = limit or 20
-            _, all_results = run_vector_search(
-                table, Fabric, search_term, limit=limit, category=sanitized_categories
+            all_results = await run_in_threadpool(
+                _search_index, search_term, limit, sanitized_categories
             )
-            print("sanitized_categories in text search:", sanitized_categories)
 
             search_time = time.time() - search_start
             logThis.info(
@@ -270,6 +257,8 @@ async def image_search(
 
     except HTTPException:
         raise
-    except Exception as e:
-        logThis.error(f"Search failed; using sample fallback results: {str(e)}")
-        return _fallback_search_response(search_term, limit, page, per_page)
+    except Exception as exc:
+        logThis.exception("Fabric index search failed")
+        raise HTTPException(
+            status_code=503, detail="Fabric search is temporarily unavailable."
+        ) from exc
