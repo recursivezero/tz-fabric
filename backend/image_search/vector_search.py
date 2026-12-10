@@ -1,6 +1,8 @@
-# vector_search.py
-import time
 from typing import Any, List, Optional, Tuple
+
+from PIL import Image
+
+from image_search.color_rank import dominant_color, rank_color_matches
 
 
 def _display_image_path(image_uri: Optional[str]) -> Optional[str]:
@@ -23,48 +25,35 @@ def _display_image_path(image_uri: Optional[str]) -> Optional[str]:
 
 
 def run_vector_search(
-    table, schema, search_query: Any, limit: int = 6, category: List = []
+    table, search_query: Any, limit: int = 6, category: Optional[List[str]] = None
 ) -> Tuple[List[Any], List[str]]:
-    print(category)
-    """Optimized vector search with same interface but faster performance.
-
-    Args:
-        database (str): Path to the LanceDB database.
-        table_name (str): Name of the table to search.
-        schema: Pydantic schema of the table.
-        search_query (Any): The search query (text, PIL.Image, or image path).
-        limit (int, optional): Maximum number of results. Defaults to 6.
-        category (str | None, optional): The category to filter by. Defaults to None.
-
-    Returns:
-        Tuple[List[Any], List[str]]: (image_uris, formatted_image_paths)
-    """
-    # Start timing
-    start_time = time.perf_counter()
-
-    # Perform the vector search
-    where_clause = " OR ".join(f"tag == '{c}'" for c in (category or []))
-    print("WHERE CLAUSE:", where_clause)
-    query = table.search(search_query)
-    print(f"Initial search query constructed: {query}")  # Debug log
+    """Embed the query with the model recorded in the searched index."""
+    embedding = table.embedding_functions["vector"].function
+    vector = embedding.compute_query_embeddings(search_query)[0]
+    query = table.search(vector, vector_column_name="vector", query_type="vector")
+    query = query.distance_type("cosine")
 
     if category:
+        where_clause = " OR ".join(f"tag == '{c}'" for c in category)
         query = query.where(where_clause, prefilter=True)
 
-    rs = query.limit(limit).to_pydantic(schema)
+    color = (
+        dominant_color(search_query) if isinstance(search_query, Image.Image) else None
+    )
+    columns = ["image_uri"] if color is None else ["image_uri", "vector"]
+    candidate_limit = limit if color is None else min(3 * limit, 100)
+    rows = query.select(columns).limit(candidate_limit).to_list()
+    if color is not None:
+        rows = rank_color_matches(table, rows, color)
 
-    # Process results with optimized path handling
     image_uris = []
     image_paths = []
-
-    for result in rs:
-        if hasattr(result, "image_uri"):
-            image_uris.append(result.image_uri)
-            display_path = _display_image_path(result.image_uri)
-            if display_path:
-                image_paths.append(display_path)
-
-    # Debug timing (comment out in production)
-    search_time = time.perf_counter() - start_time
-    print(f"Vector search executed in {search_time:.2f}s")
+    for row in rows:
+        uri = row["image_uri"]
+        display_path = _display_image_path(uri)
+        if display_path:
+            image_uris.append(uri)
+            image_paths.append(display_path)
+            if len(image_paths) >= limit:
+                break
     return image_uris, image_paths

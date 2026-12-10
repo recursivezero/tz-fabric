@@ -48,7 +48,10 @@ s3_client = boto3.client(
 
 
 def upload_file(
-    file_obj, key: str, bucket_name: str | None = R2_BUCKET_NAME
+    file_obj,
+    key: str,
+    bucket_name: str | None = R2_BUCKET_NAME,
+    content_type: str = "application/octet-stream",
 ) -> Boolean:
     """
     Upload a file-like object to S3.
@@ -77,7 +80,7 @@ def upload_file(
             bucket_name,
             key,
             ExtraArgs={
-                "ContentType": "application/octet-stream",
+                "ContentType": content_type,
             },
         )
 
